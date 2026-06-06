@@ -1,21 +1,23 @@
 <#PSScriptInfo
-.VERSION 3.0
+.VERSION 3.1
 .AUTHOR Christopher Jackson
 .COMPANYNAME Reason2Funk Records
 .DESCRIPTION
     StreamGate — Unified Live Stream System State Controller
-    
+
     Persists ARM state to disk so ARM and RESTORE can be called as
     separate invocations (e.g. from an external launcher or hotkey).
-    
+
     Modes:
         -Mode ARM       Snapshot state, kill services, disable Defender
         -Mode RESTORE   Reload snapshot, re-enable services, restore Defender
         -Mode TOGGLE    ARM, wait for keypress, RESTORE (interactive)
         -Mode STATUS    Show current snapshot state without modifying anything
-    
-    Snapshot file: $env:TEMP\StreamGate_Snapshot.json
-    Log file:      $env:TEMP\StreamGate.log
+
+    Use -Force with ARM/TOGGLE to overwrite an existing snapshot.
+
+    Snapshot file: $env:ProgramData\StreamGate\StreamGate_Snapshot.json
+    Log file:      $env:ProgramData\StreamGate\StreamGate.log
 #>
 
 #Requires -Version 5.1
@@ -23,7 +25,12 @@
 
 param(
     [ValidateSet("ARM", "RESTORE", "TOGGLE", "STATUS")]
-    [string]$Mode = "TOGGLE"
+    [string]$Mode = "TOGGLE",
+
+    # Overwrite an existing snapshot when ARMing. Without this, ARM refuses to
+    # run if a snapshot already exists, because re-ARMing would capture the
+    # already-modified state as the new "baseline" and corrupt RESTORE.
+    [switch]$Force
 )
 
 Set-StrictMode -Version Latest
@@ -33,8 +40,16 @@ $ErrorActionPreference = "Stop"
 # PATHS
 # ============================================================================
 
-$SnapshotPath = Join-Path $env:TEMP "StreamGate_Snapshot.json"
-$LogPath      = Join-Path $env:TEMP "StreamGate.log"
+# Use a fixed, machine-wide location so ARM and RESTORE resolve the same files
+# regardless of which account/elevation context launches each invocation
+# ($env:TEMP varies per user/elevation and could hide the snapshot from RESTORE).
+$StreamGateDir = Join-Path $env:ProgramData "StreamGate"
+$SnapshotPath  = Join-Path $StreamGateDir "StreamGate_Snapshot.json"
+$LogPath       = Join-Path $StreamGateDir "StreamGate.log"
+
+if (-not (Test-Path $StreamGateDir)) {
+    New-Item -ItemType Directory -Path $StreamGateDir -Force | Out-Null
+}
 
 # ============================================================================
 # STATIC SERVICE LIST
@@ -130,8 +145,8 @@ function Resolve-PerSessionServices {
     $resolved = [System.Collections.Generic.List[string]]::new()
 
     foreach ($base in $PerSessionServiceBases) {
-        $matches = Get-Service -Name "$base*" -ErrorAction SilentlyContinue
-        foreach ($svc in $matches) {
+        $matchedServices = Get-Service -Name "$base*" -ErrorAction SilentlyContinue
+        foreach ($svc in $matchedServices) {
             $resolved.Add($svc.Name)
             Write-Log "Resolved per-session service: $($svc.Name)" "DarkCyan"
         }
@@ -166,7 +181,7 @@ function Save-Snapshot {
     }
 }
 
-function Load-Snapshot {
+function Import-Snapshot {
 
     if (-not (Test-Path $SnapshotPath)) {
         Write-Log "No snapshot found at $SnapshotPath — cannot restore." "Red"
@@ -176,6 +191,16 @@ function Load-Snapshot {
     try {
         $raw      = Get-Content -Path $SnapshotPath -Raw -Encoding UTF8
         $snapshot = $raw | ConvertFrom-Json
+
+        # ConvertTo-Json collapses a single-element array to a scalar (and an
+        # empty array to $null), so normalize StoppedServices back to a
+        # [string[]] here. Every consumer (RESTORE, STATUS) can then rely on
+        # array semantics (.Count, foreach) without special-casing.
+        $stopped = @()
+        if ($null -ne $snapshot.StoppedServices) {
+            $stopped = @($snapshot.StoppedServices)
+        }
+        $snapshot.StoppedServices = [string[]]$stopped
 
         Write-Log "Snapshot loaded. ARM timestamp: $($snapshot.Timestamp)" "Green"
         return $snapshot
@@ -197,7 +222,7 @@ function Remove-Snapshot {
 # DEFENDER CONTROL
 # ============================================================================
 
-function Capture-DefenderState {
+function Get-DefenderState {
 
     try {
         $prefs = Get-MpPreference
@@ -367,15 +392,24 @@ function Start-TargetServices {
 # ============================================================================
 
 function Invoke-Arm {
+    param([switch]$Force)
 
     Write-Log "=== ARMING STREAM STATE ===" "Magenta"
 
+    # Refuse to re-ARM over an existing snapshot. Re-ARMing would capture the
+    # already-disabled Defender state and already-stopped services as the new
+    # "baseline", so a later RESTORE would revert to the armed (not original)
+    # state and never restart the originally-stopped services.
     if (Test-Path $SnapshotPath) {
-        Write-Log "WARNING: Existing snapshot found — system may already be armed. Overwriting." "Yellow"
+        if (-not $Force) {
+            Write-Log "Existing snapshot found — system may already be ARMED. Refusing to re-ARM (this would corrupt the saved baseline). Run RESTORE first, or pass -Force to overwrite." "Red"
+            exit 1
+        }
+        Write-Log "WARNING: Existing snapshot found — overwriting because -Force was specified." "Yellow"
     }
 
     # Capture Defender state BEFORE making any changes
-    $defenderState = Capture-DefenderState
+    $defenderState = Get-DefenderState
 
     # Build full service list: static + dynamically resolved per-session services
     $perSessionServices = Resolve-PerSessionServices
@@ -384,8 +418,14 @@ function Invoke-Arm {
     # Shut down WSL before stopping services (WSLService may not stop cleanly otherwise)
     Stop-WSL
 
-    # Disable Defender
-    Disable-Defender
+    # Only disable Defender if we successfully captured its prior state. If
+    # capture failed, RESTORE could not faithfully revert it, so leave it alone.
+    if ($null -ne $defenderState) {
+        Disable-Defender
+    }
+    else {
+        Write-Log "WARNING: Defender state could not be captured — skipping Defender changes to avoid an unrestorable state." "Yellow"
+    }
 
     # Stop services and record which ones were actually running
     $stoppedServices = Stop-TargetServices -ServiceList $fullServiceList
@@ -400,7 +440,7 @@ function Invoke-Restore {
 
     Write-Log "=== RESTORING SYSTEM STATE ===" "Magenta"
 
-    $snapshot = Load-Snapshot
+    $snapshot = Import-Snapshot
 
     if (-not $snapshot) {
         Write-Log "CRITICAL: Cannot restore — no valid snapshot available." "Red"
@@ -432,7 +472,7 @@ function Invoke-Status {
     Write-Log "=== STREAMGATE STATUS ===" "Magenta"
 
     if (Test-Path $SnapshotPath) {
-        $snapshot = Load-Snapshot
+        $snapshot = Import-Snapshot
         if ($snapshot) {
             Write-Log "State: ARMED (snapshot from $($snapshot.Timestamp))" "Yellow"
             Write-Log "Stopped services recorded: $($snapshot.StoppedServices.Count)" "Cyan"
@@ -453,7 +493,7 @@ function Invoke-Status {
 switch ($Mode) {
 
     "ARM" {
-        Invoke-Arm
+        Invoke-Arm -Force:$Force
     }
 
     "RESTORE" {
@@ -461,12 +501,19 @@ switch ($Mode) {
     }
 
     "TOGGLE" {
-        Invoke-Arm
-        Write-Host ""
-        Write-Host "[StreamGate] Stream environment ready. Launch OBS / your stack now." -ForegroundColor Magenta
-        Write-Host ""
-        Read-Host "Press ENTER after stream ends to restore system state"
-        Invoke-Restore
+        # ARM is outside the try so a failed/refused ARM does NOT trigger a
+        # restore. Once ARM succeeds, the finally guarantees RESTORE runs even
+        # if the wait is interrupted (Ctrl+C), so the system is never left armed.
+        Invoke-Arm -Force:$Force
+        try {
+            Write-Host ""
+            Write-Host "[StreamGate] Stream environment ready. Launch OBS / your stack now." -ForegroundColor Magenta
+            Write-Host ""
+            Read-Host "Press ENTER after stream ends to restore system state"
+        }
+        finally {
+            Invoke-Restore
+        }
     }
 
     "STATUS" {

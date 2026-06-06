@@ -77,6 +77,13 @@ StreamGate solves this by enforcing a controlled state change:
 .\StreamGate.ps1 -Mode ARM
 ```
 
+ARM refuses to run if a snapshot already exists (to avoid corrupting the saved
+baseline). Run `-Mode RESTORE` first, or pass `-Force` to overwrite:
+
+```powershell
+.\StreamGate.ps1 -Mode ARM -Force
+```
+
 ---
 
 ### Restore system after stream
@@ -111,8 +118,17 @@ StreamGate/
 ├── StreamGate.ps1
 ├── README.md
 ├── .gitignore
-└── %TEMP%\StreamGate_Snapshot.json (runtime)
+└── %ProgramData%\StreamGate\ (runtime)
+    ├── StreamGate_Snapshot.json
+    └── StreamGate.log
 ```
+
+> The snapshot and log live under `%ProgramData%\StreamGate\` (a fixed,
+> machine-wide location) so that separate ARM and RESTORE invocations resolve
+> the same files regardless of the account/elevation context.
+
+> In TOGGLE mode, once ARM succeeds the system is always restored on exit
+> (even if the wait is interrupted), so it is never left in an armed state.
 
 ---
 
