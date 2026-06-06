@@ -1,0 +1,14 @@
+# Windows
+Thumbs.db
+Desktop.ini
+
+# Logs / snapshots
+*.log
+*.json
+
+# Temp
+*.tmp
+
+# IDEs
+.vscode/
+.idea/
