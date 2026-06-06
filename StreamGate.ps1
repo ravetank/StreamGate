@@ -23,6 +23,43 @@
 #Requires -Version 5.1
 #Requires -RunAsAdministrator
 
+<#
+.SYNOPSIS
+    Deterministic live-stream system-state controller (ARM / RESTORE / TOGGLE / STATUS).
+
+.DESCRIPTION
+    Snapshots Microsoft Defender real-time settings and a curated list of
+    background Windows services, disables/stops them for streaming, and
+    restores the exact prior state afterward. State is persisted to disk so
+    ARM and RESTORE can run as separate elevated invocations.
+
+.PARAMETER Mode
+    ARM      Capture state, shut down WSL, disable Defender, stop services.
+    RESTORE  Reload the snapshot, restore Defender, restart stopped services.
+    TOGGLE   ARM, wait for a keypress, then RESTORE (default; interactive).
+    STATUS   Show the current snapshot state without modifying anything.
+
+.PARAMETER Force
+    Overwrite an existing snapshot when ARMing. Without it, ARM refuses to run
+    when a snapshot already exists, to avoid corrupting the saved baseline.
+
+.EXAMPLE
+    .\StreamGate.ps1 -Mode ARM
+    Prepares the system for streaming and writes a snapshot.
+
+.EXAMPLE
+    .\StreamGate.ps1 -Mode RESTORE
+    Restores the system from the snapshot written by ARM.
+
+.EXAMPLE
+    .\StreamGate.ps1
+    Interactive TOGGLE: ARM, wait for ENTER, then RESTORE.
+
+.NOTES
+    Requires Windows PowerShell 5.1+ and Administrator privileges.
+    Snapshot/log directory: $env:ProgramData\StreamGate\
+#>
+[CmdletBinding()]
 param(
     [ValidateSet("ARM", "RESTORE", "TOGGLE", "STATUS")]
     [string]$Mode = "TOGGLE",
@@ -50,6 +87,10 @@ $LogPath       = Join-Path $StreamGateDir "StreamGate.log"
 if (-not (Test-Path $StreamGateDir)) {
     New-Item -ItemType Directory -Path $StreamGateDir -Force | Out-Null
 }
+
+# Snapshot schema version. Bump when the on-disk JSON shape changes so that
+# RESTORE can detect and reject snapshots it does not understand.
+$SnapshotSchemaVersion = 1
 
 # ============================================================================
 # STATIC SERVICE LIST
@@ -99,6 +140,14 @@ $PerSessionServiceBases = @(
 function Write-Log {
     param(
         [string]$Message,
+
+        # Constrain to valid [ConsoleColor] names so a typo can't throw inside
+        # Write-Host (which would abort the script under ErrorActionPreference=Stop).
+        [ValidateSet(
+            "Black", "DarkBlue", "DarkGreen", "DarkCyan", "DarkRed", "DarkMagenta",
+            "DarkYellow", "Gray", "DarkGray", "Blue", "Green", "Cyan", "Red",
+            "Magenta", "Yellow", "White"
+        )]
         [string]$Color = "Cyan"
     )
 
@@ -117,19 +166,13 @@ function Write-Log {
 }
 
 # ============================================================================
-# ELEVATION CHECK
+# STARTUP
+#
+# Elevation is enforced by '#Requires -RunAsAdministrator' above, so no manual
+# check is needed — PowerShell refuses to run the script without it.
 # ============================================================================
 
-$principal = New-Object Security.Principal.WindowsPrincipal(
-    [Security.Principal.WindowsIdentity]::GetCurrent()
-)
-
-if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    Write-Host "[StreamGate] CRITICAL: Requires Administrator privileges." -ForegroundColor Red
-    exit 1
-}
-
-Write-Log "Elevation confirmed. StreamGate $Mode initiated." "Green"
+Write-Log "StreamGate $Mode initiated." "Green"
 
 # ============================================================================
 # DYNAMIC PER-SESSION SERVICE RESOLUTION
@@ -166,6 +209,7 @@ function Save-Snapshot {
     )
 
     $snapshot = @{
+        Version          = $SnapshotSchemaVersion
         Timestamp        = (Get-Date -Format "o")
         DefenderState    = $DefenderState
         StoppedServices  = $StoppedServices
@@ -191,6 +235,17 @@ function Import-Snapshot {
     try {
         $raw      = Get-Content -Path $SnapshotPath -Raw -Encoding UTF8
         $snapshot = $raw | ConvertFrom-Json
+
+        # Reject snapshots from an incompatible schema version. Older snapshots
+        # (pre-versioning) have no Version property; treat those as version 0.
+        $version = 0
+        if ($snapshot.PSObject.Properties.Name -contains "Version") {
+            $version = [int]$snapshot.Version
+        }
+        if ($version -ne $SnapshotSchemaVersion) {
+            Write-Log "CRITICAL: Snapshot schema version $version is not supported (expected $SnapshotSchemaVersion). Refusing to restore from it." "Red"
+            return $null
+        }
 
         # ConvertTo-Json collapses a single-element array to a scalar (and an
         # empty array to $null), so normalize StoppedServices back to a
@@ -312,8 +367,15 @@ function Stop-WSL {
     if (Get-Command wsl.exe -ErrorAction SilentlyContinue) {
         Write-Log "Shutting down WSL subsystem..." "Yellow"
         wsl.exe --shutdown
+        # Native commands don't honor ErrorActionPreference, so check the exit
+        # code explicitly rather than assuming the shutdown succeeded.
+        if ($LASTEXITCODE -ne 0) {
+            Write-Log "WARNING: wsl.exe --shutdown returned exit code $LASTEXITCODE." "Yellow"
+        }
+        else {
+            Write-Log "WSL shutdown issued." "Green"
+        }
         Start-Sleep -Seconds 2
-        Write-Log "WSL shutdown issued." "Green"
     }
     else {
         Write-Log "wsl.exe not found — skipping WSL shutdown." "DarkCyan"
